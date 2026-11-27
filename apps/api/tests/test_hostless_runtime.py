@@ -2,6 +2,7 @@ import base64
 import importlib.util
 import json
 import os
+import signal
 from pathlib import Path
 import sys
 import threading
@@ -379,3 +380,50 @@ def test_supervisor_records_memory_samples(tmp_path, monkeypatch):
     import time
     time.sleep(0.2)
     assert samples and samples[0] == (0.5, 0.5)
+
+
+def test_tree_anon_counts_descendants(tmp_path):
+    for pid, kb in ((10, 100), (11, 50), (12, 25)):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "status").write_text("Name:\tx\nRssAnon:\t%d kB\n" % kb)
+    tree = {10: [11], 11: [12], 12: []}
+    assert runtime.tree_anon_bytes(10, tmp_path, find_children=tree.get) == 175 * 1024
+
+
+def test_oversized_ingestion_worker_gets_a_warm_shutdown(monkeypatch):
+    class Worker:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+    events, killed = [], []
+    monkeypatch.setattr(runtime, "emit", events.append)
+    small = runtime.recycle_oversized_ingestion({"ingestion": Worker()}, measure=lambda pid: 200 << 20,
+                                                kill=lambda pid, sig: killed.append((pid, sig)))
+    assert small is False and killed == []
+    big = runtime.recycle_oversized_ingestion({"ingestion": Worker()}, measure=lambda pid: 400 << 20,
+                                              kill=lambda pid, sig: killed.append((pid, sig)))
+    assert big is True and killed == [(4321, signal.SIGTERM)]
+    assert events[0] == {"event": "runtime.ingestion_recycle", "anon_mb": 400}
+
+
+def test_supervisor_restarts_a_recycled_ingestion_worker(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "INGESTION_CHECK_SECONDS", 0)
+    calls = []
+
+    def recycle(children):
+        if not calls:
+            calls.append(children["ingestion"].pid)
+            children["ingestion"].terminate()
+            return True
+        return False
+
+    stop = threading.Event()
+    snapshots = []
+    timer = threading.Timer(2.0, stop.set)
+    timer.start()
+    commands = {"ingestion": ([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path)}
+    runtime.supervise(commands, dict(os.environ), stop, grace_seconds=1, memory_fraction=lambda: 0.4,
+                      recycle_ingestion=recycle, on_started=lambda c: snapshots.append(c["ingestion"].pid))
+    assert len(snapshots) == 2 and snapshots[0] == calls[0] != snapshots[1]

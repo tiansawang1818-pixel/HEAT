@@ -314,6 +314,49 @@ def child_pids(parent_pid, proc=Path("/proc")):
     return pids
 
 
+def tree_anon_bytes(pid, proc=Path("/proc"), find_children=None):
+    """Private (RssAnon) memory of a process and its descendants."""
+    find_children = find_children or (lambda parent: child_pids(parent, proc))
+    total, pending, seen = 0, [pid], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        try:
+            for line in (proc / str(current) / "status").read_text().splitlines():
+                if line.startswith("RssAnon:"):
+                    total += int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            continue
+        pending.extend(find_children(current))
+    return total
+
+
+# The Celery worker's main process and embedded Beat grew slowly (private
+# memory 264 MB on 18 Nov to 326 MB on 27 Nov) while the prefork child is
+# already replaced above 150 MB. Past this size the supervisor asks the
+# worker for a warm shutdown (running tasks finish; acks_late redelivers
+# anything unfinished) and starts a fresh one. The web and API stay up.
+INGESTION_RECYCLE_BYTES = 340 * 1024 * 1024
+INGESTION_CHECK_SECONDS = 60
+
+
+def recycle_oversized_ingestion(children, *, measure=tree_anon_bytes, kill=os.killpg):
+    worker = children.get("ingestion")
+    if worker is None or worker.poll() is not None:
+        return False
+    size = measure(worker.pid)
+    if size <= INGESTION_RECYCLE_BYTES:
+        return False
+    emit({"event": "runtime.ingestion_recycle", "anon_mb": size // (1024 * 1024)})
+    try:
+        kill(worker.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def relieve_memory(children, fraction, *, kill=os.kill, find_children=child_pids):
     """Replace the API worker before the container reaches its memory limit.
 
@@ -336,7 +379,7 @@ def relieve_memory(children, fraction, *, kill=os.kill, find_children=child_pids
 
 
 def supervise(commands, env, stop=None, *, grace_seconds=25, on_started=None, ready_ports=None,
-              memory_fraction=anon_memory_fraction):
+              memory_fraction=anon_memory_fraction, recycle_ingestion=None):
     stop = stop if stop is not None else threading.Event()
     children = {}
     try:
@@ -355,6 +398,8 @@ def supervise(commands, env, stop=None, *, grace_seconds=25, on_started=None, re
             on_started(children)
         restarts = {name: [] for name in commands}
         next_memory_check = relief_allowed_at = 0.0
+        next_ingestion_check = time.monotonic() + INGESTION_CHECK_SECONDS
+        recycle_ingestion = recycle_ingestion or recycle_oversized_ingestion
         next_sample = time.monotonic() + SAMPLE_INTERVAL_SECONDS
         peak = None
         while not stop.wait(0.2):
@@ -371,6 +416,11 @@ def supervise(commands, env, stop=None, *, grace_seconds=25, on_started=None, re
                 if fraction is not None and fraction >= MEMORY_RELIEF_FRACTION and now >= relief_allowed_at:
                     relieve_memory(children, fraction)
                     relief_allowed_at = now + MEMORY_RELIEF_COOLDOWN_SECONDS
+            if now >= next_ingestion_check:
+                next_ingestion_check = now + INGESTION_CHECK_SECONDS
+                if recycle_ingestion(children):
+                    # A warm shutdown can wait for a running task.
+                    next_ingestion_check = now + 15 * 60
             for name, child in list(children.items()):
                 if child.poll() is None:
                     continue
