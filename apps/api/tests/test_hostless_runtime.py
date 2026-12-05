@@ -407,6 +407,13 @@ def test_oversized_ingestion_worker_gets_a_warm_shutdown(monkeypatch):
     assert big is True and killed == [(4321, signal.SIGTERM)]
     assert events[0] == {"event": "runtime.ingestion_recycle", "anon_mb": 400}
 
+    def refuse(pid, sig):
+        raise PermissionError("not permitted")
+
+    denied = runtime.recycle_oversized_ingestion({"ingestion": Worker()}, measure=lambda pid: 400 << 20, kill=refuse)
+    assert denied is False
+    assert events[-1] == {"event": "runtime.ingestion_recycle_failed", "error_type": "PermissionError"}
+
 
 def test_supervisor_restarts_a_recycled_ingestion_worker(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "INGESTION_CHECK_SECONDS", 0)
@@ -427,3 +434,21 @@ def test_supervisor_restarts_a_recycled_ingestion_worker(tmp_path, monkeypatch):
     runtime.supervise(commands, dict(os.environ), stop, grace_seconds=1, memory_fraction=lambda: 0.4,
                       recycle_ingestion=recycle, on_started=lambda c: snapshots.append(c["ingestion"].pid))
     assert len(snapshots) == 2 and snapshots[0] == calls[0] != snapshots[1]
+
+
+
+def test_a_failing_housekeeping_step_never_ends_the_supervisor(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runtime, "INGESTION_CHECK_SECONDS", 0)
+
+    def broken(children):
+        raise PermissionError("not permitted")
+
+    stop = threading.Event()
+    timer = threading.Timer(1.0, stop.set)
+    timer.start()
+    commands = {"ingestion": ([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path)}
+    result = runtime.supervise(commands, dict(os.environ), stop, grace_seconds=1, memory_fraction=lambda: 0.95,
+                               recycle_ingestion=broken)
+    assert result == 0
+    out = capsys.readouterr().out
+    assert "runtime.ingestion_recycle_failed" in out

@@ -342,7 +342,7 @@ INGESTION_RECYCLE_BYTES = 340 * 1024 * 1024
 INGESTION_CHECK_SECONDS = 60
 
 
-def recycle_oversized_ingestion(children, *, measure=tree_anon_bytes, kill=os.killpg):
+def recycle_oversized_ingestion(children, *, measure=tree_anon_bytes, kill=os.kill):
     worker = children.get("ingestion")
     if worker is None or worker.poll() is not None:
         return False
@@ -350,9 +350,13 @@ def recycle_oversized_ingestion(children, *, measure=tree_anon_bytes, kill=os.ki
     if size <= INGESTION_RECYCLE_BYTES:
         return False
     emit({"event": "runtime.ingestion_recycle", "anon_mb": size // (1024 * 1024)})
+    # Signal the Celery main process only; it stops its pool and Beat itself.
+    # Signalling the whole process group raised PermissionError twice (30 Nov
+    # and 1 Dec), which ended the supervisor and restarted the container.
     try:
         kill(worker.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except OSError as error:
+        emit({"event": "runtime.ingestion_recycle_failed", "error_type": type(error).__name__})
         return False
     return True
 
@@ -372,7 +376,7 @@ def relieve_memory(children, fraction, *, kill=os.kill, find_children=child_pids
     for pid in workers:
         try:
             kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except OSError:
             pass
     emit({"event": "runtime.memory_relief", "anon_fraction": round(fraction, 3), "recycled_workers": len(workers)})
     return workers
@@ -414,11 +418,20 @@ def supervise(commands, env, stop=None, *, grace_seconds=25, on_started=None, re
                     threading.Thread(target=record_sample, args=(fraction, peak), daemon=True).start()
                     next_sample, peak = now + SAMPLE_INTERVAL_SECONDS, None
                 if fraction is not None and fraction >= MEMORY_RELIEF_FRACTION and now >= relief_allowed_at:
-                    relieve_memory(children, fraction)
+                    try:
+                        relieve_memory(children, fraction)
+                    except Exception as error:
+                        emit({"event": "runtime.memory_relief_failed", "error_type": type(error).__name__})
                     relief_allowed_at = now + MEMORY_RELIEF_COOLDOWN_SECONDS
             if now >= next_ingestion_check:
                 next_ingestion_check = now + INGESTION_CHECK_SECONDS
-                if recycle_ingestion(children):
+                try:
+                    recycled = recycle_ingestion(children)
+                except Exception as error:
+                    # Housekeeping must never end the supervisor.
+                    emit({"event": "runtime.ingestion_recycle_failed", "error_type": type(error).__name__})
+                    recycled = False
+                if recycled:
                     # A warm shutdown can wait for a running task.
                     next_ingestion_check = now + 15 * 60
             for name, child in list(children.items()):
