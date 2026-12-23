@@ -48,8 +48,11 @@ class BangkokBoundaryConnector(SourceConnector):
     def __init__(self) -> None:
         self._used_snapshot = False
         self._verified_via_mirror = False
+        self._catalog_unreachable = False
 
     def monitor_warning(self) -> Optional[str]:
+        if self._catalog_unreachable:
+            return "เชื่อมต่อแค็ตตาล็อก กทม. และแหล่งข้อมูลสำรองไม่สำเร็จ ระบบยังใช้ขอบเขตที่เผยแพร่และตรวจสอบแล้ว"
         if self._used_snapshot:
             return "เชื่อมต่อแค็ตตาล็อก กทม. ไม่สำเร็จ จึงตรวจสอบสำเนาจากแค็ตตาล็อกข้อมูลเปิดของรัฐ"
         return None
@@ -62,6 +65,7 @@ class BangkokBoundaryConnector(SourceConnector):
     def discover(self, latest_asset_id: Optional[str] = None, checkpoint: Optional[Dict[str, Any]] = None) -> List[SourceAsset]:
         self._used_snapshot = False
         self._verified_via_mirror = False
+        self._catalog_unreachable = False
         try:
             response = httpx.get(
                 settings.bma_boundary_catalog_url,
@@ -70,7 +74,7 @@ class BangkokBoundaryConnector(SourceConnector):
             )
             response.raise_for_status()
             body = response.json()
-        except httpx.TransportError as exc:
+        except httpx.HTTPError as exc:
             # The snapshot is a first-publication fallback. A later outage must
             # preserve the currently published geometry, regardless of version.
             if not latest_asset_id and (settings.bma_boundary_snapshot_dir / "manifest.json").is_file():
@@ -79,8 +83,12 @@ class BangkokBoundaryConnector(SourceConnector):
                 # The national open-data catalog republishes the same official
                 # resource and still lists the published version as current.
                 return []
+            if latest_asset_id:
+                self._catalog_unreachable = True
+                logger.warning("BMA catalog unavailable; retaining published boundary: %s", type(exc).__name__)
+                return []
             raise ConnectorError("BMA boundary catalog request failed: %s" % exc) from exc
-        except (httpx.HTTPError, ValueError) as exc:
+        except ValueError as exc:
             raise ConnectorError("BMA boundary catalog request failed: %s" % exc) from exc
         return self._catalog_asset(body, settings.bma_boundary_dataset_id, settings.bma_boundary_resource_id,
                                    latest_asset_id=latest_asset_id)

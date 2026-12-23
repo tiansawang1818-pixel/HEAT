@@ -162,8 +162,8 @@ def test_bundled_official_boundaries_publish_only_as_bootstrap_when_origin_unrea
     assert db.scalar(select(func.count()).select_from(GeographicArea)) == 50
     assert db.scalar(select(SourceCheck)).status == "degraded"
 
-    with pytest.raises(ConnectorError, match="origin unreachable"):
-        run_monitor(db, connector, requested_by="test")
+    retry = run_monitor(db, connector, requested_by="test")
+    assert retry["status"] == "degraded" and retry["processed"] == 0
     assert db.scalar(select(func.count()).select_from(DatasetVersion)) == 1
     assert db.get(DatasetVersion, version.id).status == "published"
 

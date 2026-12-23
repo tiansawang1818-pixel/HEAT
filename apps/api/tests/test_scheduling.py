@@ -102,3 +102,8 @@ def test_unsuccessful_or_never_published_sources_retry_hourly_not_weekly(db):
                           checksum="x", status="published"))
     db.commit()
     assert dispatch_due_sources(db, _queue(), now=now)["dispatched"] == []
+
+    check.status = "failed"
+    db.commit()
+    assert dispatch_due_sources(db, _queue(), now=now)["dispatched"] == []
+    assert len(dispatch_due_sources(db, _queue(), now=now + timedelta(days=7))["dispatched"]) == 1

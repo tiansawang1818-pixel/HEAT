@@ -12,6 +12,17 @@ from app.services.source_registry import SOURCE_KEYS
 UNSUCCESSFUL_RETRY_SECONDS = 3600
 
 
+def source_check_interval(source, check, has_published: bool) -> int:
+    interval = source.check_interval_seconds
+    if check and (check.status != "success" or not has_published):
+        # Published administrative boundaries change infrequently. An outage
+        # remains visible but is checked on the normal weekly cadence.
+        if source.source_type == "boundary" and has_published:
+            return interval
+        return min(interval, UNSUCCESSFUL_RETRY_SECONDS)
+    return interval
+
+
 def _aware(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
@@ -55,13 +66,10 @@ def dispatch_due_sources(db: Session, enqueue: Callable, *, now: Optional[dateti
                 job = parent
             else:
                 check = db.scalar(select(SourceCheck).where(SourceCheck.source_id == source.id).order_by(desc(SourceCheck.checked_at)).limit(1))
-                interval = source.check_interval_seconds
-                if check and (check.status != "success" or not db.scalar(select(DatasetVersion.id).where(
+                has_published = bool(db.scalar(select(DatasetVersion.id).where(
                     DatasetVersion.source_id == source.id, DatasetVersion.status == "published",
-                ).limit(1))):
-                    # A degraded check or a source with nothing published yet retries
-                    # hourly instead of waiting a full cadence (up to a week).
-                    interval = min(interval, UNSUCCESSFUL_RETRY_SECONDS)
+                ).limit(1))) if check else False
+                interval = source_check_interval(source, check, has_published)
                 if check and now < _aware(check.checked_at) + timedelta(seconds=interval):
                     continue
                 last_failed_dispatch = db.scalar(select(IngestionJob).where(

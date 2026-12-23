@@ -33,6 +33,16 @@ def test_readiness_closes_redis_and_does_not_expose_outage_details(db, monkeypat
     assert "private-host" not in str(result)
 
 
+def test_readiness_allows_remote_redis_tls_handshake(db, monkeypatch):
+    connection = MagicMock()
+    connection.__enter__.return_value.ping.return_value = True
+    connect = MagicMock(return_value=connection)
+    monkeypatch.setattr(redis.Redis, "from_url", connect)
+    assert _check(production_readiness(db), "queue.redis")["status"] == "ready"
+    assert connect.call_args.kwargs["socket_connect_timeout"] >= 3
+    assert connect.call_args.kwargs["socket_timeout"] >= 3
+
+
 def test_readiness_does_not_claim_provider_or_end_to_end_verification(db, monkeypatch):
     for name, value in {
         "environment": "production", "demo_mode": False, "allow_fixture_ingestion": False,

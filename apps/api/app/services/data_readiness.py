@@ -48,8 +48,8 @@ def published_data_readiness(db):
         checked = bool(last_check and last_check.status == "success" and (now - _aware(last_check.checked_at)).total_seconds() <= max(120, 2 * source.check_interval_seconds))
         if not checked and source.source_type == "boundary":
             # The official catalogs refuse the hosting region; an administrator's
-            # browser in Thailand can confirm the version instead. Hourly server
-            # retries keep failing, so look for any recent successful check.
+            # browser in Thailand can confirm the version instead. Look for any
+            # recent successful check during a provider outage.
             recent = db.scalar(select(SourceCheck).where(SourceCheck.source_id == source.id, SourceCheck.status == "success")
                                .order_by(desc(SourceCheck.checked_at)).limit(1))
             # District boundaries change only by decree, so one confirmation of
@@ -62,7 +62,7 @@ def published_data_readiness(db):
             add("check." + SOURCE_KEYS[source.dataset_id], False, "การตรวจล่าสุด: " + source.name,
                 "ต่อแหล่งข้อมูลจากเซิร์ฟเวอร์นี้ไม่สำเร็จ"
                 + (" (%s)" % last_check.error_message[:120] if last_check and last_check.error_message else "")
-                + " ยังใช้ขอบเขตทางการที่ผ่านการตรวจล่าสุด ระบบลองใหม่ทุกชั่วโมง", warning=True)
+                + " ยังใช้ขอบเขตทางการที่ผ่านการตรวจล่าสุด ระบบตรวจใหม่ตามรอบของแหล่งข้อมูล", warning=True)
         else:
             add("check." + SOURCE_KEYS[source.dataset_id], checked, "การตรวจล่าสุด: " + source.name,
                 "ตรวจแหล่งข้อมูลสำเร็จภายในรอบที่กำหนด" if checked else "ต้องยืนยันการตรวจ provider ล่าสุดและ scheduler บนระบบนี้")

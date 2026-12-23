@@ -126,8 +126,8 @@ def production_readiness(db: Session, *, probe_dependencies: bool = True) -> Dic
 
             with redis.Redis.from_url(
                 settings.redis_url,
-                socket_connect_timeout=0.35,
-                socket_timeout=0.35,
+                socket_connect_timeout=3,
+                socket_timeout=3,
             ) as client:
                 redis_ready = bool(client.ping())
         except Exception:

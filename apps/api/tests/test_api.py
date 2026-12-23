@@ -1281,6 +1281,12 @@ def test_recycled_worker_reuses_the_shared_readiness_payload(db, monkeypatch):
     response = api_router._cached_dashboard_response(db, "unit/shared", build, stale_while_revalidate=True)
     assert _json.loads(response.body) == {"audit": "ok"} and len(calls) == 1
 
+    # Redis entries must not gain a fresh TTL every time a worker restarts.
+    store[api_router._SHARED_CACHE_PREFIX + "unit/shared:stored_at"] = b"1"
+    api_router._RESPONSE_CACHE.clear()
+    refreshed = api_router._cached_dashboard_response(db, "unit/shared", lambda session: {"audit": "new"})
+    assert _json.loads(refreshed.body) == {"audit": "new"}
+
 
 def test_priority_map_features_use_only_each_districts_latest_score(client, db):
     from datetime import datetime, timedelta, timezone

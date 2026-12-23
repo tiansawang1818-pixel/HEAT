@@ -74,6 +74,7 @@ from app.services.runtime_status import recent_runtime_events, runtime_status
 from app.services.forecast_workflow import ForecastInProgress, compute_forecast
 from app.services.data_readiness import published_data_readiness
 from app.services.locks import LockBackendUnavailable
+from app.services.scheduling import source_check_interval
 from app.services.analytics import EXCLUDED_QUALITY
 from app.services.versions import INDICATOR_DATASETS, LAYER_DATASETS, current_versions, indicator_version_pool, published_version
 
@@ -258,7 +259,7 @@ def _format_source_status(source: DataSource, latest_any: Optional[DatasetVersio
         status, reason = _freshness_status(source, latest, now)
     elif check and check.status == "failed":
         status, reason = "error", check.error_message or "เชื่อมต่อผู้ให้บริการไม่สำเร็จ"
-    next_check = _aware(check.checked_at) + timedelta(seconds=source.check_interval_seconds) if check and source.check_interval_seconds else None
+    next_check = _aware(check.checked_at) + timedelta(seconds=source_check_interval(source, check, latest is not None)) if check and source.check_interval_seconds else None
     return {
         "id": source.id,
         "source_name": source.name,
@@ -424,14 +425,22 @@ def _shared_dashboard_entry(name: str, key: str, seconds: int) -> Optional[tuple
     try:
         import redis
         with redis.Redis.from_url(settings.redis_url, socket_connect_timeout=2, socket_timeout=2) as client:
-            stored_key, body = client.mget(_SHARED_CACHE_PREFIX + name + ":key", _SHARED_CACHE_PREFIX + name + ":body")
+            prefix = _SHARED_CACHE_PREFIX + name
+            stored_key, body, stored_at = client.mget(prefix + ":key", prefix + ":body", prefix + ":stored_at")
     except Exception as exc:
         logger.warning("Shared dashboard cache read failed for %s: %s", name, type(exc).__name__)
         return None
-    if not stored_key or not body:
+    if not stored_key or not body or not stored_at:
         return None
     stored_key = stored_key.decode("utf-8", "replace")
-    entry = (stored_key, time.monotonic() + seconds if stored_key == key else 0, body)
+    try:
+        age = time.time() - float(stored_at)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(age):
+        return None
+    remaining = max(0.0, seconds - age) if 0 <= age < seconds else 0
+    entry = (stored_key, time.monotonic() + remaining if stored_key == key else 0, body)
     _RESPONSE_CACHE[name] = entry
     return entry
 
@@ -440,7 +449,8 @@ def _store_shared_dashboard(name: str, key: str, body: bytes) -> None:
     try:
         import redis
         with redis.Redis.from_url(settings.redis_url, socket_connect_timeout=2, socket_timeout=2) as client:
-            client.mset({_SHARED_CACHE_PREFIX + name + ":key": key, _SHARED_CACHE_PREFIX + name + ":body": body})
+            prefix = _SHARED_CACHE_PREFIX + name
+            client.mset({prefix + ":key": key, prefix + ":body": body, prefix + ":stored_at": str(time.time())})
     except Exception as exc:
         # The in-process cache still serves this worker.
         logger.warning("Shared dashboard cache write failed for %s: %s", name, type(exc).__name__)
@@ -2618,8 +2628,7 @@ def system_data_readiness(db: Session = Depends(get_db)) -> Response:
     # The full readiness audit runs dozens of queries against a remote database
     # (about 9 s); any publication, check or job invalidates it immediately, and
     # approvals made by admins show up within two minutes.
-    return _cached_dashboard_response(db, "system/data-readiness", lambda session: published_data_readiness(session), seconds=120,
-                                     stale_while_revalidate=True)
+    return _cached_dashboard_response(db, "system/data-readiness", lambda session: published_data_readiness(session), seconds=120)
 
 
 @router.post("/sources/bma-boundaries/browser-check")

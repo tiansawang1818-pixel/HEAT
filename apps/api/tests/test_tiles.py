@@ -97,6 +97,7 @@ def test_tile_url_rejects_unexpected_hosts_and_missing_xyz_placeholders():
 def test_current_tiles_mosaic_recent_scenes_newest_on_top(db, monkeypatch):
     from datetime import timedelta
     older = _published_raster(db)
+    older.observed_at = datetime.now(timezone.utc) - timedelta(days=10)
     newer = DatasetVersion(source_id=older.source_id, source_asset_id="LANDSAT/LC09/C02/T1_L2/LC09_NEWER",
                            source_version="newer", status="published", quality_status="valid", layer_version=4,
                            observed_at=older.observed_at + timedelta(days=8), published_at=older.published_at)
