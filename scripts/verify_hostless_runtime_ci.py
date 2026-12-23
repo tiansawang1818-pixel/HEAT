@@ -111,12 +111,22 @@ def main():
             assert int(fields["oom_kill"]) == 0
             samples.append({"memory_bytes": int(lines[0]), "cpu_usage_usec": int(fields["usage_usec"])})
             time.sleep(2)
-        # Kill one real idle worker. Fail-fast must stop the whole application,
-        # and a provider-style restart must start all four processes again.
+        # Kill one real idle worker. The supervisor must replace that child
+        # without interrupting the API or web processes.
         run(["docker", "exec", name, "python", "-c", "import os,signal; os.kill(%d,signal.SIGKILL)" % processes["ingestion"]])
-        exit_code = run(["docker", "wait", name], capture=True, timeout=45).strip()
-        assert exit_code != "0"
-        run(["docker", "start", name], capture=True)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                replacement = inspect_runtime()
+            except subprocess.CalledProcessError:
+                time.sleep(1)
+                continue
+            if replacement["ingestion"] != processes["ingestion"]:
+                assert replacement["api"] == processes["api"] and replacement["web"] == processes["web"]
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError("Supervisor did not replace the failed ingestion worker")
         wait_ready()
         inspect_runtime()
         code = "from sqlalchemy import func,select; from app.db.session import SessionLocal; from app.models.entities import SourceCheck; d=SessionLocal(); assert d.scalar(select(func.count()).select_from(SourceCheck))==0; d.close(); print('No external provider checks')"
@@ -127,7 +137,7 @@ def main():
             "cpu_limit": 0.3, "memory_limit_bytes": 768 * 1024 ** 2,
             "provider_assigned_web_port": 8000,
             "peak_sampled_memory_bytes": max(row["memory_bytes"] for row in samples),
-            "sample_count": len(samples), "process_count": 5,
+            "sample_count": len(samples), "process_count": len(processes),
             "read_only_root_filesystem": True, "swap_enabled": False,
             "pages_api_admin_gates_sse_verified": True, "child_failure_and_restart_verified": True,
             "concurrent_startup_reads_with_sse": len(startup_paths),
